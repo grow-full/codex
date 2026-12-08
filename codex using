@@ -17,6 +17,9 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
 
+CONTEXT_BASELINE_TOKENS = 12_000
+
+
 SESSIONS = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
 
 
@@ -169,7 +172,7 @@ class UsageIndicator:
     def fetch_account(self):
         try:
             result = read_account_usage()
-        except (OSError, EOFError, ValueError):
+        except (OSError, EOFError, ValueError, TimeoutError):
             result = {}
         GLib.idle_add(self.update_account, result)
 
@@ -241,8 +244,14 @@ class UsageIndicator:
                 details.append(f"마지막 모델 호출 · {last:,} 토큰")
                 window = info.get("model_context_window")
                 if isinstance(window, int) and window > 0:
-                    percent = max(0, min(100, round(last * 100 / window)))
-                    details.insert(0, f"대화 컨텍스트 · 약 {percent}% 사용")
+                    effective_window = window - CONTEXT_BASELINE_TOKENS
+                    if effective_window > 0:
+                        used = max(0, last - CONTEXT_BASELINE_TOKENS)
+                        remaining = max(0, effective_window - used)
+                        percent = 100 - math.floor(remaining * 100 / effective_window + 0.5)
+                    else:
+                        percent = 100
+                    details.insert(0, f"최근 세션 컨텍스트 · {percent}% 사용")
             try:
                 recorded = datetime.fromisoformat(entry["timestamp"]).astimezone()
                 details.append(f"대화 기록 시각 · {recorded:%m/%d %H:%M:%S}")
