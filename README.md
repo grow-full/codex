@@ -43,3 +43,11 @@ DESKTOP
 ## 사용량을 읽는 위치
 
 세션 사용량은 `~/.codex/sessions`의 로컬 기록에서 읽습니다. `CODEX_HOME`을 설정했다면 해당 경로의 `sessions`를 사용합니다. 계정 사용량은 Codex CLI의 App Server를 통해 조회하며, 응답에서 값이 제공되지 않으면 메뉴에 조회할 수 없다고 표시합니다.
+
+## Ubuntu 독에서 다시 클릭해 창 최소화
+
+Ubuntu 기본 독에서 파일 앱 아이콘을 눌러 폴더 창을 앞으로 가져온 뒤, 같은 아이콘을 다시 눌러 최소화하려면 아래 설정을 적용하세요. 같은 앱의 창이 여러 개 열려 있으면 창 선택 화면이 표시됩니다. 이 설정은 독의 모든 앱 아이콘에 적용됩니다.
+
+```bash
+gsettings set org.gnome.shell.extensions.dash-to-dock click-action 'focus-minimize-or-appspread'
+```
