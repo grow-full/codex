@@ -1,0 +1,6 @@
+{
+  "uuid": "dock-hover-scale@local",
+  "name": "Ubuntu Dock Hover Scale",
+  "description": "Enlarges hovered Ubuntu Dock icons and their neighbors.",
+  "shell-version": ["46"]
+}

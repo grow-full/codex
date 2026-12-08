@@ -7,7 +7,6 @@ import shutil
 import subprocess
 import threading
 import time
-from datetime import datetime
 from pathlib import Path
 
 import cairo
@@ -17,16 +16,10 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
 
-CONTEXT_BASELINE_TOKENS = 12_000
-
-
-SESSIONS = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
-
-
 def ring_icon(percent):
     directory = Path(GLib.get_user_runtime_dir()) / "codex-usage-icons"
     directory.mkdir(mode=0o700, exist_ok=True)
-    icon = directory / f"context-color-{percent}.png"
+    icon = directory / f"account-{percent}.png"
     if not icon.exists():
         surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 64, 64)
         pen = cairo.Context(surface)
@@ -35,7 +28,7 @@ def ring_icon(percent):
         pen.set_source_rgba(0.92, 0.95, 0.98, 0.35)
         pen.arc(32, 32, 26, 0, math.tau)
         pen.stroke()
-        if percent:
+        if percent is not None and percent > 0:
             if percent >= 90:
                 pen.set_source_rgb(1.0, 0.40, 0.44)
             elif percent >= 75:
@@ -47,30 +40,6 @@ def ring_icon(percent):
             pen.stroke()
         surface.write_to_png(str(icon))
     return os.fsencode(icon)
-
-
-def token_event(path):
-    with path.open("rb") as log:
-        offset = log.seek(0, 2)
-        remainder = b""
-        while offset:
-            size = min(offset, 65536)
-            offset -= size
-            log.seek(offset)
-            lines = (log.read(size) + remainder).split(b"\n")
-            remainder = lines.pop(0) if offset else b""
-            for line in reversed(lines):
-                if b'"token_count"' not in line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except (ValueError, UnicodeError):
-                    continue
-                payload = entry.get("payload")
-                if (entry.get("type") == "event_msg" and isinstance(payload, dict)
-                        and payload.get("type") == "token_count"
-                        and isinstance(payload.get("info"), dict)):
-                    return entry
 
 
 def read_account_usage():
@@ -126,7 +95,6 @@ def read_account_usage():
 
 class UsageIndicator:
     def __init__(self):
-        self.cache = {}
         self.account = None
         self.account_pending = False
         self.library = ctypes.CDLL("libayatana-appindicator3.so.1")
@@ -147,7 +115,7 @@ class UsageIndicator:
             b"codex_usage", b"utilities-terminal-symbolic", 0,
         )
         self.menu = Gtk.Menu()
-        self.rows = [Gtk.MenuItem() for _ in range(9)]
+        self.rows = [Gtk.MenuItem() for _ in range(3)]
         for row in self.rows:
             row.set_sensitive(False)
             self.menu.append(row)
@@ -156,10 +124,8 @@ class UsageIndicator:
         self.menu.append(refresh)
         self.menu.show_all()
         self.library.app_indicator_set_menu(self.indicator, hash(self.menu))
-        self.library.app_indicator_set_label(self.indicator, b"Codex", b"Codex")
         self.refresh()
         self.library.app_indicator_set_status(self.indicator, 1)
-        GLib.timeout_add_seconds(10, self.refresh)
         self.refresh_account()
         GLib.timeout_add_seconds(60, self.refresh_account)
 
@@ -182,10 +148,11 @@ class UsageIndicator:
         self.refresh()
         return GLib.SOURCE_REMOVE
 
-    def account_rows(self):
+    def account_usage(self):
         if self.account is None:
-            return ["Codex 계정 사용량 조회 중"]
+            return None, ["Codex 계정 사용량 조회 중"]
         details = []
+        primary_percent = None
         rate_result = self.account.get(2, {})
         limits = (rate_result.get("rateLimitsByLimitId") or {}).get("codex")
         limits = limits or rate_result.get("rateLimits") or {}
@@ -193,8 +160,11 @@ class UsageIndicator:
             window = limits.get(key) or {}
             used = window.get("usedPercent")
             minutes = window.get("windowDurationMins")
-            if not isinstance(used, (int, float)) or not isinstance(minutes, int):
+            if (not isinstance(used, (int, float)) or not math.isfinite(used)
+                    or not isinstance(minutes, int)):
                 continue
+            if key == "primary":
+                primary_percent = used
             duration = "주간" if minutes == 10080 else (
                 f"{minutes // 60}시간" if minutes % 60 == 0 else f"{minutes}분"
             )
@@ -207,60 +177,15 @@ class UsageIndicator:
             details.append(f"계정 누적 · {lifetime:,} 토큰")
         else:
             details.append("계정 누적 토큰 조회 안 됨")
-        return details
-
-    def latest_usage(self):
-        files = []
-        for path in SESSIONS.glob("*/*/*/rollout-*.jsonl"):
-            try:
-                files.append((path.stat().st_mtime_ns, path))
-            except OSError:
-                continue
-        for modified, path in sorted(files, reverse=True):
-            cached = self.cache.get(path)
-            if cached and cached[0] == modified:
-                entry = cached[1]
-            else:
-                try:
-                    entry = token_event(path)
-                except OSError:
-                    continue
-                self.cache[path] = (modified, entry)
-            if entry:
-                return entry
+        return primary_percent, details
 
     def refresh(self):
-        percent = 0
-        details = ["Codex 사용량 기록 대기 중"]
-        entry = self.latest_usage()
-        if entry:
-            payload = entry["payload"]
-            info = payload["info"]
-            total = (info.get("total_token_usage") or {}).get("total_tokens")
-            last = (info.get("last_token_usage") or {}).get("total_tokens")
-            if isinstance(total, int):
-                details = [f"최근 세션 누적 · {total:,} 토큰"]
-            if isinstance(last, int):
-                details.append(f"마지막 모델 호출 · {last:,} 토큰")
-                window = info.get("model_context_window")
-                if isinstance(window, int) and window > 0:
-                    effective_window = window - CONTEXT_BASELINE_TOKENS
-                    if effective_window > 0:
-                        used = max(0, last - CONTEXT_BASELINE_TOKENS)
-                        remaining = max(0, effective_window - used)
-                        percent = 100 - math.floor(remaining * 100 / effective_window + 0.5)
-                    else:
-                        percent = 100
-                    details.insert(0, f"최근 세션 컨텍스트 · {percent}% 사용")
-            try:
-                recorded = datetime.fromisoformat(entry["timestamp"]).astimezone()
-                details.append(f"대화 기록 시각 · {recorded:%m/%d %H:%M:%S}")
-            except (KeyError, ValueError, TypeError):
-                pass
-
-        details.extend(self.account_rows())
+        used, details = self.account_usage()
+        percent = round(min(100, max(0, used))) if used is not None else None
+        label = f"Codex {used:g}%" if used is not None else "Codex"
+        self.library.app_indicator_set_label(self.indicator, label.encode(), b"Codex 100%")
         self.library.app_indicator_set_icon_full(
-            self.indicator, ring_icon(percent), "Codex 컨텍스트 사용량".encode(),
+            self.indicator, ring_icon(percent), "Codex 계정 한도 사용률".encode(),
         )
         for index, row in enumerate(self.rows):
             if index < len(details):
@@ -268,7 +193,6 @@ class UsageIndicator:
                 row.show()
             else:
                 row.hide()
-        return GLib.SOURCE_CONTINUE
 
 
 if __name__ == "__main__":

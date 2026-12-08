@@ -1,0 +1,6 @@
+{
+  "uuid": "clock-on-right@local",
+  "name": "Clock on Right",
+  "description": "Moves the GNOME date and time menu to the right end of the panel.",
+  "shell-version": ["46"]
+}
