@@ -1,0 +1,267 @@
+import ctypes
+import json
+import math
+import os
+import select
+import shutil
+import subprocess
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+
+
+SESSIONS = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+
+
+def ring_icon(percent):
+    directory = Path(GLib.get_user_runtime_dir()) / "codex-usage-icons"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    icon = directory / f"context-color-{percent}.png"
+    if not icon.exists():
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 64, 64)
+        pen = cairo.Context(surface)
+        pen.set_line_width(10)
+        pen.set_line_cap(cairo.LINE_CAP_ROUND)
+        pen.set_source_rgba(0.92, 0.95, 0.98, 0.35)
+        pen.arc(32, 32, 26, 0, math.tau)
+        pen.stroke()
+        if percent:
+            if percent >= 90:
+                pen.set_source_rgb(1.0, 0.40, 0.44)
+            elif percent >= 75:
+                pen.set_source_rgb(1.0, 0.69, 0.35)
+            else:
+                pen.set_source_rgb(0.39, 0.75, 1.0)
+            start = -math.pi / 2
+            pen.arc(32, 32, 26, start, start + math.tau * percent / 100)
+            pen.stroke()
+        surface.write_to_png(str(icon))
+    return os.fsencode(icon)
+
+
+def token_event(path):
+    with path.open("rb") as log:
+        offset = log.seek(0, 2)
+        remainder = b""
+        while offset:
+            size = min(offset, 65536)
+            offset -= size
+            log.seek(offset)
+            lines = (log.read(size) + remainder).split(b"\n")
+            remainder = lines.pop(0) if offset else b""
+            for line in reversed(lines):
+                if b'"token_count"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                payload = entry.get("payload")
+                if (entry.get("type") == "event_msg" and isinstance(payload, dict)
+                        and payload.get("type") == "token_count"
+                        and isinstance(payload.get("info"), dict)):
+                    return entry
+
+
+def read_account_usage():
+    codex = shutil.which("codex") or str(Path.home() / ".local/bin/codex")
+    with subprocess.Popen(
+        [codex, "app-server", "--stdio"], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+    ) as server:
+        deadline = time.monotonic() + 12
+        pending = b""
+
+        def send(method, **fields):
+            request = json.dumps({"method": method, **fields}) + "\n"
+            server.stdin.write(request.encode())
+
+        def receive():
+            nonlocal pending
+            while b"\n" not in pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([server.stdout], [], [], remaining)[0]:
+                    raise TimeoutError("Codex App Server did not respond")
+                chunk = os.read(server.stdout.fileno(), 65536)
+                if not chunk:
+                    raise EOFError("Codex App Server closed the connection")
+                pending += chunk
+            line, pending = pending.split(b"\n", 1)
+            return json.loads(line)
+
+        try:
+            send("initialize", id=1, params={
+                "clientInfo": {"name": "codex_usage_indicator", "version": "1.0.0"},
+            })
+            while (response := receive()).get("id") != 1:
+                pass
+            if "result" not in response:
+                return {}
+            send("initialized")
+            send("account/rateLimits/read", id=2)
+            send("account/usage/read", id=3)
+            results = {}
+            try:
+                while len(results) < 2:
+                    response = receive()
+                    if response.get("id") in (2, 3):
+                        results[response["id"]] = response.get("result") or {}
+            except (TimeoutError, EOFError):
+                pass
+            return results
+        finally:
+            if server.poll() is None:
+                server.kill()
+
+
+class UsageIndicator:
+    def __init__(self):
+        self.cache = {}
+        self.account = None
+        self.account_pending = False
+        self.library = ctypes.CDLL("libayatana-appindicator3.so.1")
+        self.library.app_indicator_new.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+        self.library.app_indicator_new.restype = ctypes.c_void_p
+        self.library.app_indicator_set_menu.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.library.app_indicator_set_status.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.library.app_indicator_set_icon_full.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+        ]
+        self.library.app_indicator_set_label.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+        ]
+        for name in ("set_menu", "set_status", "set_icon_full", "set_label"):
+            getattr(self.library, f"app_indicator_{name}").restype = None
+
+        self.indicator = self.library.app_indicator_new(
+            b"codex_usage", b"utilities-terminal-symbolic", 0,
+        )
+        self.menu = Gtk.Menu()
+        self.rows = [Gtk.MenuItem() for _ in range(9)]
+        for row in self.rows:
+            row.set_sensitive(False)
+            self.menu.append(row)
+        refresh = Gtk.MenuItem(label="지금 새로고침")
+        refresh.connect("activate", lambda _: self.refresh_account())
+        self.menu.append(refresh)
+        self.menu.show_all()
+        self.library.app_indicator_set_menu(self.indicator, hash(self.menu))
+        self.library.app_indicator_set_label(self.indicator, b"Codex", b"Codex")
+        self.refresh()
+        self.library.app_indicator_set_status(self.indicator, 1)
+        GLib.timeout_add_seconds(10, self.refresh)
+        self.refresh_account()
+        GLib.timeout_add_seconds(60, self.refresh_account)
+
+    def refresh_account(self):
+        if not self.account_pending:
+            self.account_pending = True
+            threading.Thread(target=self.fetch_account, daemon=True).start()
+        return GLib.SOURCE_CONTINUE
+
+    def fetch_account(self):
+        try:
+            result = read_account_usage()
+        except (OSError, EOFError, ValueError):
+            result = {}
+        GLib.idle_add(self.update_account, result)
+
+    def update_account(self, result):
+        self.account_pending = False
+        self.account = result
+        self.refresh()
+        return GLib.SOURCE_REMOVE
+
+    def account_rows(self):
+        if self.account is None:
+            return ["Codex 계정 사용량 조회 중"]
+        details = []
+        rate_result = self.account.get(2, {})
+        limits = (rate_result.get("rateLimitsByLimitId") or {}).get("codex")
+        limits = limits or rate_result.get("rateLimits") or {}
+        for key in ("primary", "secondary"):
+            window = limits.get(key) or {}
+            used = window.get("usedPercent")
+            minutes = window.get("windowDurationMins")
+            if not isinstance(used, (int, float)) or not isinstance(minutes, int):
+                continue
+            duration = "주간" if minutes == 10080 else (
+                f"{minutes // 60}시간" if minutes % 60 == 0 else f"{minutes}분"
+            )
+            details.append(f"계정 {duration} 한도 · {used:g}% 사용")
+        if not details:
+            details.append("Codex 계정 한도 조회 안 됨")
+        summary = self.account.get(3, {}).get("summary") or {}
+        lifetime = summary.get("lifetimeTokens")
+        if isinstance(lifetime, int):
+            details.append(f"계정 누적 · {lifetime:,} 토큰")
+        else:
+            details.append("계정 누적 토큰 조회 안 됨")
+        return details
+
+    def latest_usage(self):
+        files = []
+        for path in SESSIONS.glob("*/*/*/rollout-*.jsonl"):
+            try:
+                files.append((path.stat().st_mtime_ns, path))
+            except OSError:
+                continue
+        for modified, path in sorted(files, reverse=True):
+            cached = self.cache.get(path)
+            if cached and cached[0] == modified:
+                entry = cached[1]
+            else:
+                try:
+                    entry = token_event(path)
+                except OSError:
+                    continue
+                self.cache[path] = (modified, entry)
+            if entry:
+                return entry
+
+    def refresh(self):
+        percent = 0
+        details = ["Codex 사용량 기록 대기 중"]
+        entry = self.latest_usage()
+        if entry:
+            payload = entry["payload"]
+            info = payload["info"]
+            total = (info.get("total_token_usage") or {}).get("total_tokens")
+            last = (info.get("last_token_usage") or {}).get("total_tokens")
+            if isinstance(total, int):
+                details = [f"최근 세션 누적 · {total:,} 토큰"]
+            if isinstance(last, int):
+                details.append(f"마지막 모델 호출 · {last:,} 토큰")
+                window = info.get("model_context_window")
+                if isinstance(window, int) and window > 0:
+                    percent = max(0, min(100, round(last * 100 / window)))
+                    details.insert(0, f"대화 컨텍스트 · 약 {percent}% 사용")
+            try:
+                recorded = datetime.fromisoformat(entry["timestamp"]).astimezone()
+                details.append(f"대화 기록 시각 · {recorded:%m/%d %H:%M:%S}")
+            except (KeyError, ValueError, TypeError):
+                pass
+
+        details.extend(self.account_rows())
+        self.library.app_indicator_set_icon_full(
+            self.indicator, ring_icon(percent), "Codex 컨텍스트 사용량".encode(),
+        )
+        for index, row in enumerate(self.rows):
+            if index < len(details):
+                row.set_label(details[index])
+                row.show()
+            else:
+                row.hide()
+        return GLib.SOURCE_CONTINUE
+
+
+if __name__ == "__main__":
+    indicator = UsageIndicator()
+    Gtk.main()
